@@ -1,0 +1,13 @@
+{
+  "name": "tmux-claude-team-marketplace",
+  "owner": {
+    "name": "n.swami"
+  },
+  "plugins": [
+    {
+      "name": "tmux-claude-team",
+      "source": "./",
+      "description": "Autonomous tmux dev-company simulation with a JSON ticket board."
+    }
+  ]
+}
