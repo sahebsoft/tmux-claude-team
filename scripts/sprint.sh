@@ -8,7 +8,7 @@ PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
 
 CHANGE="${1:?usage: sprint.sh \"<change request>\" [project_dir]}"
-PROJECT_DIR="${2:-$(cat "$PLUGIN_DIR/.last-run" 2>/dev/null)}"
+PROJECT_DIR="${2:-$(last_run)}"
 team_load "$PROJECT_DIR"
 
 tmux has-session -t "$SESSION" 2>/dev/null \

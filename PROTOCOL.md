@@ -36,6 +36,20 @@ ticket.sh board
 ## Git discipline
 - Commit ONLY the files your ticket touched: `git add <file1> <file2> ...` — **NEVER `git add -A` or `git add .`** (teammates work in the same repo concurrently and you would sweep their files into your commit).
 
+## Shared artifacts (CRITICAL for parallel work)
+When several tickets must produce the SAME artifact (a file that has to stay
+byte-identical everywhere, a common interface, a config every module copies):
+- **One owner.** The leader gives the canonical artifact its own ticket with ONE
+  assignee. Everyone else CONSUMES the owner's output verbatim (copy the file /
+  import the module) — never re-implement it independently. N people writing
+  "the same" thing produce N subtly different things.
+- **A verification command.** The owning ticket's description must include a
+  concrete command that proves the invariant (e.g. `cmp a/x b/x`, a diff loop, a
+  test). Whoever moves any dependent ticket to `done` runs it first and pastes
+  the result in a ticket comment.
+- The leader re-runs the invariant commands before delivering to the client —
+  claims don't count, command output does.
+
 ## Rules of autonomy (CRITICAL)
 1. **NEVER ask the human user anything. NEVER wait for human input.** There is no human. Make every decision yourself, decisively, keeping scope small.
 2. The system is **message-driven**: when you finish anything, immediately `msg.sh` the person who must act next. If you don't, the company stalls.

@@ -16,5 +16,8 @@ If the system tells you there is a CHANGE REQUEST: read the new section at the e
 
 ## Acceptance (when leader tells you it's delivered)
 1. In the workspace, verify EVERY requirement by actually running the product (real commands, real output).
-2. All pass → `msg.sh leader "ACCEPTED - all requirements verified"` .
-3. Any fail → `msg.sh leader "REJECTED: req N fails - <exact command and error>"` (one message listing all failures). Then wait for the next delivery and re-verify.
+   **Never accept on the leader's claims or summaries — only on command output you produced yourself.**
+   If REQUIREMENTS.md carries a verification command per requirement (it should — you wrote it that way), run each one verbatim and check its output.
+2. If the requirements include cross-cutting invariants (files that must match, versions that must be pinned identically), verify those with your own commands too — do not assume the leader's checks covered the files that actually changed.
+3. All pass → `msg.sh leader "ACCEPTED - all requirements verified"` .
+4. Any fail → `msg.sh leader "REJECTED: req N fails - <exact command and error>"` (one message listing all failures). Then wait for the next delivery and re-verify.

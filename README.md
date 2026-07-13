@@ -59,20 +59,47 @@ Requires: `tmux`, `jq`, `git`, Claude Code CLI logged in.
 Or directly:
 
 ```bash
-scripts/start-team.sh "idea" [project_dir] [--team client,leader,dev1,tester] [--telegram]
+scripts/start-team.sh "idea" [project_dir] [--team client,leader,dev1,tester] [--telegram] [--verify <script>]
 scripts/supervise.sh  [project_dir]     # blocks until delivery (exit 0); nudges, crash-recovery, standups
 scripts/sprint.sh "change request"      # new sprint on the same running team/codebase
-scripts/status.sh     [project_dir]     # board + chat + pane snapshot
+scripts/status.sh     [project_dir]     # board + chat + pane snapshot (marks DOWN agents)
 scripts/dashboard.sh  [project_dir]     # self-contained HTML run report
 scripts/stop-team.sh                    # kill the session
 tmux attach -t claude-team              # watch the office live
 ```
 
+Runs live under `~/.claude-team/runs/` (override with `TEAM_HOME`) so plugin
+updates never orphan run history. `supervise.sh` is safe to re-run after a
+crash — all state is in files, so it just resumes (and a lock prevents two
+supervisors double-driving one project).
+
 Environment knobs:
 - `TEAM_MODEL` (default `sonnet`) and per-role `TEAM_MODEL_<ROLE>` (e.g. `TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku`)
-- `TEAM_SESSION` (default `claude-team`)
-- `TEAM_TIMEOUT` / `TEAM_STALL_SECS` / `TEAM_MAX_NUDGES` / `TEAM_STANDUP_SECS` for the supervisor
+- `TEAM_SESSION` (default `claude-team`), `TEAM_HOME` (default `~/.claude-team`)
+- `TEAM_TIMEOUT` / `TEAM_STALL_SECS` / `TEAM_MAX_NUDGES` / `TEAM_STANDUP_SECS` / `TEAM_MAX_RELAUNCHES` / `TEAM_MAX_VERIFY_REJECTIONS` for the supervisor
 - `--team` roster must include `client` and `leader`; devs are `dev1..devN`, `architect` optional (no architect → review stage is skipped)
+
+## Reliability guarantees (v0.3.0)
+
+- **Verified launches.** Every agent launch is confirmed against the actual pane
+  state; a pane that falls back to a shell is retried once and then the start
+  **aborts loudly** with the pane's real error — kickoff prompts are never typed
+  into bash. (This also fixed the WSL bug where a `PATH` containing
+  `/mnt/c/Program Files/...` word-split and silently killed every launch.)
+- **Bounded crash recovery.** The supervisor relaunches dead agents at most
+  `TEAM_MAX_RELAUNCHES` (3) times each, then exits 4 with the pane's output
+  instead of typing recovery prompts into a broken shell forever.
+- **Machine acceptance gate.** `--verify <script>` runs your script when the
+  team declares `PROJECT_COMPLETE`; a nonzero exit **rejects the completion**,
+  archives the marker, and sends the failure output back to the leader for
+  rework (up to `TEAM_MAX_VERIFY_REJECTIONS` rounds, then exit 5). Agent
+  self-assessment is no longer the last line of defense.
+- **Shared-artifact protocol.** When parallel tickets must produce identical
+  artifacts, one dev owns the canonical copy, consumers take it verbatim, and
+  the invariant has a command that the leader and client actually run
+  (PROTOCOL.md "Shared artifacts").
+- **Supervisor exit codes**: 0 complete · 2 stuck · 3 timeout · 4 agent
+  unrecoverable · 5 verify gate failed · 6 another supervisor already running.
 
 ## Layout of a run
 

@@ -117,15 +117,22 @@ case "$cmd" in
 
   board)
     echo "=== BOARD $(now) ==="
+    # NB: guard the globs — with zero tickets, `jq ... TICKET-*.json || echo 0`
+    # prints "0" from the empty slurp AND "0" from the fallback ("(0\n0)" bug).
+    shopt -s nullglob; tfiles=("$TICKETS"/TICKET-*.json); shopt -u nullglob
     for st in todo in_progress review testing blocked done; do
-      count=$(jq -rs --arg s "$st" '[.[] | select(.status==$s)] | length' "$TICKETS"/TICKET-*.json 2>/dev/null || echo 0)
+      if [ "${#tfiles[@]}" -eq 0 ]; then count=0; else
+        count=$(jq -rs --arg s "$st" '[.[] | select(.status==$s)] | length' "${tfiles[@]}")
+      fi
       echo "--- $st ($count)"
       for f in $(ls "$TICKETS"/TICKET-*.json 2>/dev/null | sort -t- -k2 -n); do
         jq -r --arg s "$st" 'select(.status==$s) | "  \(.id) [\(.assignee)] \(.title)"' "$f"
       done
     done
-    total=$(ls "$TICKETS"/TICKET-*.json 2>/dev/null | wc -l)
-    done_n=$(jq -rs '[.[] | select(.status=="done")] | length' "$TICKETS"/TICKET-*.json 2>/dev/null || echo 0)
+    total="${#tfiles[@]}"
+    if [ "$total" -eq 0 ]; then done_n=0; else
+      done_n=$(jq -rs '[.[] | select(.status=="done")] | length' "${tfiles[@]}")
+    fi
     echo "=== $done_n/$total done ==="
     ;;
 

@@ -1,29 +1,36 @@
 #!/usr/bin/env bash
 # start-team.sh — spawn the DevCo simulated software company in tmux.
 #
-# Usage: start-team.sh "<project idea>" [project_dir] [--team r1,r2,...] [--telegram]
+# Usage: start-team.sh "<project idea>" [project_dir] [--team r1,r2,...] [--telegram] [--verify <script>]
 #   --team      comma list of roles (default: client,leader,architect,dev1,dev2,tester)
 #               roles: client, leader, architect (optional), dev1..devN, tester[N]
 #   --telegram  forward key events (brief/delivery/accept/standups/crashes) to Telegram
+#   --verify    machine acceptance gate: a script/command the supervisor runs when
+#               PROJECT_COMPLETE appears; nonzero exit REJECTS the completion and
+#               sends the failure back to the leader (see supervise.sh)
 #
 # Env: TEAM_MODEL (default sonnet), TEAM_MODEL_<ROLE> per-role override (e.g.
-#      TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku), TEAM_SESSION (default claude-team)
+#      TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku), TEAM_SESSION (default claude-team),
+#      TEAM_HOME (default ~/.claude-team — where runs live)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
 
-IDEA="" PROJECT_DIR="" TEAM_CSV="client,leader,architect,dev1,dev2,tester" TELEGRAM=false
+IDEA="" PROJECT_DIR="" TEAM_CSV="client,leader,architect,dev1,dev2,tester" TELEGRAM=false VERIFY_SCRIPT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --team) TEAM_CSV="$2"; shift 2;;
     --telegram) TELEGRAM=true; shift;;
+    --verify) VERIFY_SCRIPT="$2"; shift 2;;
     *) if [ -z "$IDEA" ]; then IDEA="$1"; elif [ -z "$PROJECT_DIR" ]; then PROJECT_DIR="$1"; else echo "unexpected arg: $1" >&2; exit 1; fi; shift;;
   esac
 done
-[ -n "$IDEA" ] || { echo "usage: start-team.sh \"<project idea>\" [project_dir] [--team r1,r2,...] [--telegram]"; exit 1; }
-PROJECT_DIR="${PROJECT_DIR:-$PLUGIN_DIR/runs/run-$(date +%Y%m%d-%H%M%S)}"
+[ -n "$IDEA" ] || { echo "usage: start-team.sh \"<project idea>\" [project_dir] [--team r1,r2,...] [--telegram] [--verify <script>]"; exit 1; }
+# Runs live under TEAM_HOME, NOT inside the plugin dir — the plugin cache is
+# replaced wholesale on every plugin update, which would orphan all run history.
+PROJECT_DIR="${PROJECT_DIR:-$TEAM_HOME/runs/run-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$PROJECT_DIR"; PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"   # everything downstream needs absolute paths
 SESSION="${TEAM_SESSION:-claude-team}"
 DEFAULT_MODEL="${TEAM_MODEL:-sonnet}"
@@ -67,11 +74,17 @@ for r in "${ROLES[@]}"; do
 done
 models_json="${models_json%,}}"
 
+if [ -n "$VERIFY_SCRIPT" ]; then
+  # resolve to an absolute path when it is a file, so the supervisor can run it from anywhere
+  [ -f "$VERIFY_SCRIPT" ] && VERIFY_SCRIPT="$(cd "$(dirname "$VERIFY_SCRIPT")" && pwd)/$(basename "$VERIFY_SCRIPT")"
+fi
+
 jq -n --arg pd "$PLUGIN_DIR" --arg proj "$PROJECT_DIR" --arg ws "$WORKSPACE" \
       --arg s "$SESSION" --argjson tg "$TELEGRAM" --argjson models "$models_json" \
-      --arg roles "$(IFS=,; echo "${ROLES[*]}")" \
+      --arg roles "$(IFS=,; echo "${ROLES[*]}")" --arg verify "$VERIFY_SCRIPT" \
   '{plugin_dir:$pd, project_dir:$proj, workspace:$ws, session:$s, telegram:$tg,
-    sprint:1, roles:($roles|split(",")), models:$models}' > "$TEAM_DIR/config.json"
+    sprint:1, roles:($roles|split(",")), models:$models}
+   + (if $verify != "" then {verify_script:$verify} else {} end)' > "$TEAM_DIR/config.json"
 CONFIG="$TEAM_DIR/config.json"
 
 # ---------- 2. pre-trust the workspace so no dialogs block the agents ----------
@@ -86,7 +99,13 @@ fi
 
 # ---------- 3. tmux session with one titled pane per role ----------
 tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -n office -x 240 -y 60 -c "$WORKSPACE"
+# setsid detaches the tmux server from this process group, so the team survives
+# the launching terminal/agent session being torn down (SIGHUP on WSL/logind).
+if command -v setsid >/dev/null 2>&1 && [ -z "${TMUX:-}" ]; then
+  setsid tmux new-session -d -s "$SESSION" -n office -x 240 -y 60 -c "$WORKSPACE"
+else
+  tmux new-session -d -s "$SESSION" -n office -x 240 -y 60 -c "$WORKSPACE"
+fi
 tmux set-option -t "$SESSION" pane-border-status top
 tmux set-option -t "$SESSION" pane-border-format " #{pane_title} "
 
@@ -108,15 +127,32 @@ json="${json%,}}"
 echo "$json" | jq . > "$TEAM_DIR/panes.json"
 echo "panes: $(jq -c . "$TEAM_DIR/panes.json")"
 
-# ---------- 4. launch claude in every pane ----------
+# ---------- 4. launch claude in every pane (verified — abort on failure) ----------
+# A dead pane must never receive a kickoff: the prompt would land in bash and the
+# run would "start" with silent zombie agents. Fail loudly here instead.
 for idx in "${!ROLES[@]}"; do
   launch_agent "${PANE_IDS[$idx]}" "${ROLES[$idx]}"
 done
 
 echo "waiting for agents to boot..."
+failed=()
 for idx in "${!ROLES[@]}"; do
-  ready_wait "${PANE_IDS[$idx]}" "${ROLES[$idx]}"
+  # first pass already launched; ready_wait verifies. One retry via verified relaunch.
+  if ! ready_wait "${PANE_IDS[$idx]}" "${ROLES[$idx]}"; then
+    echo "  retrying ${ROLES[$idx]} launch..."
+    tmux send-keys -t "${PANE_IDS[$idx]}" C-c 2>/dev/null; sleep 1
+    if ! launch_agent_verified "${PANE_IDS[$idx]}" "${ROLES[$idx]}"; then
+      failed+=("${ROLES[$idx]}")
+    fi
+  fi
 done
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "" >&2
+  echo "ERROR: agent(s) failed to launch: ${failed[*]}" >&2
+  echo "The session '$SESSION' is left running for inspection: tmux attach -t $SESSION" >&2
+  echo "Common cause on WSL: 'claude' not on PATH inside a non-login shell." >&2
+  exit 1
+fi
 
 # ---------- 5. kickoff (leader first, client LAST so team is ready for the brief) ----------
 COMMON="Read \$TEAM_DIR/PROTOCOL.md and your role file fully NOW, then follow them exactly. Work autonomously, never ask the human anything, never wait for human input."
@@ -144,7 +180,7 @@ kickoff_role client
 echo ""
 echo "== DevCo is running =="
 echo "watch     : tmux attach -t $SESSION"
-echo "monitor   : $PLUGIN_DIR/scripts/supervise.sh '$PROJECT_DIR'"
+echo "monitor   : $PLUGIN_DIR/scripts/supervise.sh '$PROJECT_DIR'   (safe to re-run after a crash — it resumes)"
 echo "board     : TEAM_DIR='$TEAM_DIR' $PLUGIN_DIR/scripts/ticket.sh board"
 echo "dashboard : $PLUGIN_DIR/scripts/dashboard.sh '$PROJECT_DIR'"
-echo "$PROJECT_DIR" > "$PLUGIN_DIR/.last-run"
+remember_run "$PROJECT_DIR"

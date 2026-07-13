@@ -1,9 +1,16 @@
 {
   "name": "tmux-claude-team",
   "description": "Simulate a full software company (client, leader, architect, developers, tester) as Claude Code agents living in tmux panes. They chat via tmux send-keys, coordinate through a JSON ticket system (mini-Jira), and autonomously take a project idea from brief to accepted delivery.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "n.swami"
   },
-  "keywords": ["tmux", "multi-agent", "team", "simulation", "jira", "autonomous"]
+  "keywords": [
+    "tmux",
+    "multi-agent",
+    "team",
+    "simulation",
+    "jira",
+    "autonomous"
+  ]
 }

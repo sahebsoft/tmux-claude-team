@@ -7,16 +7,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
 
-PROJECT_DIR="${1:-$(cat "$PLUGIN_DIR/.last-run" 2>/dev/null)}"
+PROJECT_DIR="${1:-$(last_run)}"
 team_load "$PROJECT_DIR"
 OUT="$TEAM_DIR/dashboard.html"
 
 esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
 idea=$(esc < "$TEAM_DIR/IDEA.md")
-total=$(ls "$TEAM_DIR/tickets"/TICKET-*.json 2>/dev/null | wc -l)
-done_n=$(jq -rs '[.[] | select(.status=="done")] | length' "$TEAM_DIR/tickets"/TICKET-*.json 2>/dev/null || echo 0)
+shopt -s nullglob; tfiles=("$TEAM_DIR/tickets"/TICKET-*.json); shopt -u nullglob
+total="${#tfiles[@]}"
+if [ "$total" -eq 0 ]; then done_n=0; else
+  done_n=$(jq -rs '[.[] | select(.status=="done")] | length' "${tfiles[@]}")
+fi
 msgs=$(wc -l < "$TEAM_DIR/chat.log")
+# supervisor health stats (empty-safe when no supervisor ran)
+sup_nudges=$(grep -c "stall detected" "$TEAM_DIR/supervisor.log" 2>/dev/null || echo 0)
+sup_relaunches=$(grep -c "— relaunching" "$TEAM_DIR/supervisor.log" 2>/dev/null || echo 0)
 commits=$(git -C "$WORKSPACE" rev-list --count HEAD 2>/dev/null || echo 0)
 sprint=$(jq -r '.sprint' "$CONFIG")
 roster=$(jq -r '.roles | join(", ")' "$CONFIG")
@@ -57,6 +63,8 @@ cat <<EOF
   <div class="card"><div class="v">$commits</div><div class="k">commits</div></div>
   <div class="card"><div class="v">$msgs</div><div class="k">chat messages</div></div>
   <div class="card"><div class="v">$first_ts–$last_ts</div><div class="k">chat span (utc)</div></div>
+  <div class="card"><div class="v">$sup_nudges</div><div class="k">stall nudges</div></div>
+  <div class="card"><div class="v">$sup_relaunches</div><div class="k">agent relaunches</div></div>
 </div>
 <p><b>Team:</b> $roster</p>
 <h2>Ticket board</h2>

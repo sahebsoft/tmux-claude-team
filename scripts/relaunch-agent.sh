@@ -8,7 +8,7 @@ PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
 
 ROLE="${1:?role required}"
-PROJECT_DIR="${2:-$(cat "$PLUGIN_DIR/.last-run" 2>/dev/null)}"
+PROJECT_DIR="${2:-$(last_run)}"
 team_load "$PROJECT_DIR"
 
 pane=$(pane_of "$ROLE")
@@ -31,8 +31,12 @@ if [[ "$cmd" != @(bash|sh|zsh|dash) ]]; then
   tmux send-keys -t "$pane" C-c; sleep 2
 fi
 
-launch_agent "$pane" "$ROLE"
-ready_wait "$pane" "$ROLE"
+# Verified launch: never send the recovery prompt into a pane that fell back to
+# a shell — the text would execute as (broken) bash instead of briefing an agent.
+if ! launch_agent_verified "$pane" "$ROLE"; then
+  echo "ERROR: relaunch of '$ROLE' failed — claude did not come up in pane $pane" >&2
+  exit 1
+fi
 
 rf="$(base_role "$ROLE")"
 send_line "$pane" "SYSTEM RECOVERY: You are '$ROLE'. Your previous session crashed and you have been restarted. Read \$TEAM_DIR/PROTOCOL.md and \$TEAM_DIR/roles/$rf.md fully, then catch up: run ticket.sh board and 'tail -30 \$TEAM_DIR/chat.log'. Resume any of your tickets left in_progress/review, and message whoever was waiting on you. Follow the FULL ticket lifecycle from the protocol exactly (including the review stage before testing when an architect is on the roster). Work autonomously, never ask the human."

@@ -3,8 +3,11 @@
 # Usage: status.sh [project_dir]
 set -uo pipefail
 
-PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROJECT_DIR="${1:-$(cat "$PLUGIN_DIR/.last-run" 2>/dev/null)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
+source "$SCRIPT_DIR/lib.sh"
+
+PROJECT_DIR="${1:-$(last_run)}"
 [ -n "$PROJECT_DIR" ] || { echo "usage: status.sh <project_dir>"; exit 1; }
 TEAM_DIR="$PROJECT_DIR/.team"
 
@@ -20,7 +23,9 @@ echo "########## PANES (last 12 lines each) ##########"
 if [ -f "$TEAM_DIR/panes.json" ]; then
   for role in $(jq -r 'keys[]' "$TEAM_DIR/panes.json"); do
     pane=$(jq -r --arg r "$role" '.[$r]' "$TEAM_DIR/panes.json")
-    echo "===== $role ($pane) ====="
+    state="live"
+    agent_alive "$pane" || state="⚠ DOWN (shell prompt — agent not running)"
+    echo "===== $role ($pane) — $state ====="
     tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -12 || echo "(pane gone)"
     echo ""
   done

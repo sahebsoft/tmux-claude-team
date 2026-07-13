@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # supervise.sh — watch the team until the project completes.
 # Nudges on stalls, relaunches crashed agents, requests periodic standups,
+# gates completion through the optional --verify acceptance script,
 # and (if enabled) forwards key events to Telegram.
+# Safe to re-run after a crash: all state lives in files, so it resumes.
 # Usage: supervise.sh [project_dir]
-# Exit: 0 = PROJECT_COMPLETE, 2 = too many nudges (stuck), 3 = global timeout
+# Exit: 0 = PROJECT_COMPLETE (and verify passed, when configured)
+#       2 = too many nudges (stuck)      3 = global timeout
+#       4 = an agent is unrecoverable    5 = verify gate failed repeatedly
+#       6 = another supervisor is already running for this project
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
 
-PROJECT_DIR="${1:-$(cat "$PLUGIN_DIR/.last-run" 2>/dev/null)}"
+PROJECT_DIR="${1:-$(last_run)}"
 [ -n "$PROJECT_DIR" ] || { echo "usage: supervise.sh <project_dir>"; exit 1; }
 team_load "$PROJECT_DIR"
 LOG="$TEAM_DIR/supervisor.log"
 STANDUP="$TEAM_DIR/STANDUP.md"
+
+# One supervisor per project — a second copy would double-nudge and double-relaunch.
+exec 8>"$TEAM_DIR/.supervisor.lock"
+flock -n 8 || { echo "another supervisor already runs for $PROJECT_DIR"; exit 6; }
 
 STALL_SECS="${TEAM_STALL_SECS:-300}"
 MAX_NUDGES="${TEAM_MAX_NUDGES:-12}"
@@ -42,7 +51,7 @@ scan_chat() {
   chat_lines=$total
   while IFS= read -r line; do
     case "$line" in
-      *"Brief ready"*|*ACCEPTED*|*REJECTED*|*delivered*)
+      *"Brief ready"*|*ACCEPTED*|*REJECTED*|*delivered*|*BLOCKED*|*blocked*)
         say "event: $line"; tg "$line";;
     esac
   done <<<"$new"
@@ -62,26 +71,69 @@ scan_standup() {
 }
 
 # ---- crash detection: a role pane sitting at a bare shell = dead agent ----
-declare -A dead_count
+MAX_RELAUNCHES="${TEAM_MAX_RELAUNCHES:-3}"
+declare -A dead_count relaunches
 check_agents() {
   local role pane cmd
   for role in $(jq -r 'keys[]' "$TEAM_DIR/panes.json"); do
     pane=$(pane_of "$role")
     cmd=$(tmux display -p -t "$pane" '#{pane_current_command}' 2>/dev/null || echo GONE)
     case "$cmd" in
-      bash|sh|zsh|dash|GONE)
+      bash|sh|zsh|dash|fish|ksh|GONE)
         dead_count[$role]=$(( ${dead_count[$role]:-0} + 1 ))
         # require 2 consecutive sightings to avoid racing a normal restart
         if [ "${dead_count[$role]}" -ge 2 ]; then
-          say "agent '$role' is down (pane cmd: $cmd) — relaunching"
+          relaunches[$role]=$(( ${relaunches[$role]:-0} + 1 ))
+          if [ "${relaunches[$role]}" -gt "$MAX_RELAUNCHES" ]; then
+            # Relaunch keeps failing — the environment is broken (bad PATH, expired
+            # auth, ...). Looping forever just types prompts into bash; stop loudly.
+            say "agent '$role' failed to relaunch $MAX_RELAUNCHES times — unrecoverable, giving up"
+            say "last pane output for '$role':"
+            tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -6 | sed 's/^/  | /' | tee -a "$LOG"
+            tg "supervisor gave up: agent '$role' unrecoverable after $MAX_RELAUNCHES relaunches"
+            exit 4
+          fi
+          say "agent '$role' is down (pane cmd: $cmd) — relaunching (attempt ${relaunches[$role]}/$MAX_RELAUNCHES)"
           tg "agent '$role' crashed, relaunching it"
           "$SCRIPT_DIR/relaunch-agent.sh" "$role" "$PROJECT_DIR" >>"$LOG" 2>&1 \
-            && say "agent '$role' relaunched" || say "relaunch of '$role' FAILED"
+            && { say "agent '$role' relaunched"; relaunches[$role]=0; } \
+            || say "relaunch of '$role' FAILED (${relaunches[$role]}/$MAX_RELAUNCHES)"
           dead_count[$role]=0
         fi;;
       *) dead_count[$role]=0;;
     esac
   done
+}
+
+# ---- machine acceptance gate (--verify): completion only counts if it passes ----
+verify_rejections=0
+MAX_VERIFY_REJECTIONS="${TEAM_MAX_VERIFY_REJECTIONS:-3}"
+run_verify_gate() {
+  [ -n "$VERIFY_SCRIPT" ] || return 0
+  say "verify gate: running $VERIFY_SCRIPT"
+  local out rc
+  out=$( cd "$WORKSPACE" && timeout 600 bash -c "$VERIFY_SCRIPT" 2>&1 ); rc=$?
+  if [ $rc -eq 0 ]; then
+    say "verify gate PASSED"
+    tg "verify gate passed ✅"
+    return 0
+  fi
+  verify_rejections=$((verify_rejections + 1))
+  say "verify gate FAILED (rc=$rc, rejection $verify_rejections/$MAX_VERIFY_REJECTIONS)"
+  printf '%s\n' "$out" | tail -15 | sed 's/^/  | /' | tee -a "$LOG"
+  tg "verify gate FAILED (rejection $verify_rejections) — completion rejected"
+  if [ "$verify_rejections" -ge "$MAX_VERIFY_REJECTIONS" ]; then
+    say "verify gate failed $MAX_VERIFY_REJECTIONS times — giving up"
+    exit 5
+  fi
+  # reject the completion: archive the marker and send the evidence to the leader
+  mv "$TEAM_DIR/PROJECT_COMPLETE" "$TEAM_DIR/PROJECT_COMPLETE.rejected-$verify_rejections"
+  local tail_out
+  tail_out=$(printf '%s' "$out" | tail -5 | tr '\n\r"' '  '\''')
+  TEAM_ROLE=system TEAM_DIR="$TEAM_DIR" "$SCRIPT_DIR/msg.sh" leader \
+    "SYSTEM VERIFY GATE: completion REJECTED - the machine acceptance check failed (exit $rc). Output tail: $tail_out -- fix the failures, redeliver to the client, and only rewrite PROJECT_COMPLETE after the client re-accepts." \
+    >/dev/null 2>&1 || say "verify rejection message failed"
+  return 1
 }
 
 start=$(date +%s)
@@ -95,9 +147,12 @@ while true; do
   now=$(date +%s)
 
   if [ -f "$TEAM_DIR/PROJECT_COMPLETE" ]; then
-    say "PROJECT_COMPLETE detected — success"
-    tg "PROJECT COMPLETE ✅ $(head -1 "$TEAM_DIR/PROJECT_COMPLETE")"
-    exit 0
+    if run_verify_gate; then
+      say "PROJECT_COMPLETE detected — success"
+      tg "PROJECT COMPLETE ✅ $(head -1 "$TEAM_DIR/PROJECT_COMPLETE")"
+      exit 0
+    fi
+    # gate rejected the completion — keep supervising the rework
   fi
 
   if [ $((now - start)) -ge "$TIMEOUT" ]; then
