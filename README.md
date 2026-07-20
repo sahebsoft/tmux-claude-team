@@ -67,6 +67,17 @@ If you are not inside herdr, run `herdr` to attach; if herdr is not running at a
 Runs live under `~/.claude-team/runs/` (override with `TEAM_HOME`) so plugin updates never orphan run history.
 `supervise.sh` is safe to re-run after a crash — all state is in files, so it just resumes (and a lock prevents two supervisors double-driving one project).
 
+Parallel teams: give each team its own workspace label and project dir and they run side by side, each with its own sidebar workspace, supervisor, ticket board, and notifications:
+
+```bash
+TEAM_WORKSPACE=team-a scripts/start-team.sh "idea A" ~/runs/proj-a
+TEAM_WORKSPACE=team-b scripts/start-team.sh "idea B" ~/runs/proj-b
+TEAM_WORKSPACE=team-a scripts/stop-team.sh
+```
+
+Re-running with the SAME label replaces that team, so a second parallel team must use a different `TEAM_WORKSPACE`.
+`status.sh` / `sprint.sh` / `dashboard.sh` default to the most recent run — pass the project dir to address a specific team.
+
 Environment knobs:
 - `TEAM_MODEL` (default `sonnet`) and per-role `TEAM_MODEL_<ROLE>` (e.g. `TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku`)
 - `TEAM_WORKSPACE` (label of the team's herdr workspace, default `claude-team`), `TEAM_HOME` (default `~/.claude-team`)

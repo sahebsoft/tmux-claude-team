@@ -45,7 +45,7 @@ notify() {
   local sock
   sock=$(default_socket)
   [ -n "$sock" ] || return 0
-  HERDR_SOCKET_PATH="$sock" herdr notification show "🏢 DevCo" --body "$*" >/dev/null 2>&1 || true
+  HERDR_SOCKET_PATH="$sock" herdr notification show "🏢 DevCo [$WSLABEL]" --body "$*" >/dev/null 2>&1 || true
 }
 
 latest_activity() {
@@ -53,10 +53,13 @@ latest_activity() {
     -not -path '*/.git/*' -printf '%T@\n' 2>/dev/null | sort -rn | head -1 | cut -d. -f1
 }
 
-# Is any agent in the team session actively working right now (per herdr)?
+# Is any agent of THIS team actively working right now (per herdr)? Scoped to
+# the team's own herdr workspace — the session also holds the user's personal
+# agents (and possibly other teams), which must never count as our activity.
 team_working() {
   hs agent list 2>/dev/null \
-    | jq -e '.result.agents[] | select(.agent_status=="working")' >/dev/null 2>&1
+    | jq -e --arg w "$TEAM_HWS" \
+        '.result.agents[] | select(.workspace_id==$w and .agent_status=="working")' >/dev/null 2>&1
 }
 
 # "role=status role=status ..." for log lines.
