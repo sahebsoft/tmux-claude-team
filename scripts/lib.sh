@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # lib.sh — shared helpers for the claude-team scripts (herdr edition).
-# The team lives in a dedicated named herdr session; every herdr call targets
-# that session's API socket via hs(). Callers either set
-# PLUGIN_DIR/TEAM_DIR/WORKSPACE/SESSION/TEAM_SOCKET themselves (start-team.sh)
+# The team lives as one labeled workspace inside the user's DEFAULT herdr
+# session, so the whole company is visible right in their sidebar; every herdr
+# call targets that session's API socket via hs(). Callers either set
+# PLUGIN_DIR/TEAM_DIR/WORKSPACE/TEAM_SOCKET/TEAM_HWS themselves (start-team.sh)
 # or call team_load <project_dir> to read them from .team/config.json.
 
 # Durable home for run state (survives plugin cache updates).
@@ -16,19 +17,20 @@ team_load() {
   [ -f "$CONFIG" ] || { echo "ERROR: $CONFIG not found (is this a team project dir?)" >&2; exit 1; }
   PLUGIN_DIR=$(jq -r '.plugin_dir' "$CONFIG")
   WORKSPACE=$(jq -r '.workspace' "$CONFIG")
-  SESSION=$(jq -r '.session' "$CONFIG")
   TEAM_SOCKET=$(jq -r '.socket' "$CONFIG")
+  TEAM_HWS=$(jq -r '.herdr_workspace' "$CONFIG")
+  WSLABEL=$(jq -r '.workspace_label // "claude-team"' "$CONFIG")
   TELEGRAM=$(jq -r '.telegram // false' "$CONFIG")
   VERIFY_SCRIPT=$(jq -r '.verify_script // empty' "$CONFIG")
 }
 
-# All herdr calls go to the team's own named session, never the user's.
+# All herdr calls target the session recorded at team start (the default one).
 hs() { HERDR_SOCKET_PATH="$TEAM_SOCKET" herdr "$@"; }
 
-# Socket path of a named herdr session; empty when it is not running.
-session_socket() {
+# Socket path of the user's default herdr session; empty when not running.
+default_socket() {
   herdr session list --json 2>/dev/null \
-    | jq -r --arg n "$1" '.sessions[] | select(.name==$n and .running) | .socket_path' 2>/dev/null
+    | jq -r '.sessions[] | select(.default and .running) | .socket_path' 2>/dev/null
 }
 
 # Most recent run dir: durable location first, then the legacy in-plugin file.

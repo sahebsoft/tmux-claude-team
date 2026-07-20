@@ -1,14 +1,14 @@
 # tmux-claude-team
 
 A Claude Code plugin that simulates an entire software company inside [herdr](https://herdr.dev), the terminal workspace manager for AI coding agents.
-Six Claude Code agents — **client, leader, architect, dev1, dev2, tester** — each live in their own herdr tab, chat with each other through the herdr socket API, and coordinate work through a JSON ticket board (a mini-Jira).
+Six Claude Code agents — **client, leader, architect, dev1, dev2, tester** — live in a `claude-team` workspace right inside your default herdr session, one labeled tab each, chat with each other through the herdr socket API, and coordinate work through a JSON ticket board (a mini-Jira).
 You give a project idea; the company autonomously designs, implements, tests, and delivers it — the run ends when the client formally accepts.
 
 ```
-┌ herdr session: claude-team ────────────────────────┐
-│ sidebar          │ tabs: client leader architect    │
-│  ● client  idle  │       dev1 dev2 tester           │
-│  ● leader  work… │                                  │
+┌ your herdr session ────────────────────────────────┐
+│ sidebar          │ workspace: claude-team           │
+│  ● client  idle  │ tabs: client leader architect    │
+│  ● leader  work… │       dev1 dev2 tester           │
 │  ● dev1    work… │   each tab = one Claude Code     │
 │  ● tester  idle  │   instance with a role prompt    │
 └──────────────────┴──────────────────────────────────┘
@@ -58,22 +58,25 @@ scripts/supervise.sh  [project_dir]     # blocks until delivery (exit 0); nudges
 scripts/sprint.sh "change request"      # new sprint on the same running team/codebase
 scripts/status.sh     [project_dir]     # board + chat + live agent states (marks DOWN agents)
 scripts/dashboard.sh  [project_dir]     # self-contained HTML run report
-scripts/stop-team.sh                    # stop the team's herdr session
-herdr session attach claude-team        # watch the office live (tab per teammate, agent states in the sidebar)
+scripts/stop-team.sh                    # close the team's herdr workspace
 ```
+
+The team is the `claude-team` workspace in your default herdr session — just switch to it in the sidebar (tab per teammate, live agent states).
+If you are not inside herdr, run `herdr` to attach; if herdr is not running at all, `start-team.sh` boots a headless default server for you.
 
 Runs live under `~/.claude-team/runs/` (override with `TEAM_HOME`) so plugin updates never orphan run history.
 `supervise.sh` is safe to re-run after a crash — all state is in files, so it just resumes (and a lock prevents two supervisors double-driving one project).
 
 Environment knobs:
 - `TEAM_MODEL` (default `sonnet`) and per-role `TEAM_MODEL_<ROLE>` (e.g. `TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku`)
-- `TEAM_SESSION` (default `claude-team`), `TEAM_HOME` (default `~/.claude-team`)
+- `TEAM_WORKSPACE` (label of the team's herdr workspace, default `claude-team`), `TEAM_HOME` (default `~/.claude-team`)
 - `TEAM_TIMEOUT` / `TEAM_STALL_SECS` / `TEAM_MAX_NUDGES` / `TEAM_STANDUP_SECS` / `TEAM_MAX_RELAUNCHES` / `TEAM_MAX_VERIFY_REJECTIONS` for the supervisor
 - `--team` roster must include `client` and `leader`; devs are `dev1..devN`, `architect` optional (no architect → review stage is skipped)
 
-## herdr-native supervision (v0.4.0)
+## herdr-native supervision (v0.4.0, v0.5.0)
 
-- **The team is a named herdr session.** `start-team.sh` boots a headless `herdr --session claude-team server`, so the run survives the launching terminal; attach and detach freely with `herdr session attach claude-team`.
+- **The team lives in YOUR herdr session.** `start-team.sh` creates a `claude-team` workspace in the default session, so the whole company is one sidebar click away while you keep working elsewhere; the herdr server owns the panes, so the run survives the launching terminal.
+  (If herdr is not running, a headless default server is booted for you.)
 - **Agent states, not terminal scraping.** herdr's Claude Code integration reports each agent's live state per pane.
   Launch verification, crash detection, and `status.sh` all read `idle / working / done / blocked` from the herdr API (with foreground-process checks as the fallback layer).
 - **Smarter stall detection.** A stall now requires quiet files AND no agent working — an agent deep in a long think is no longer nudged mid-thought just because it wrote nothing for five minutes.

@@ -39,12 +39,11 @@ TG_SCRIPT="${TEAM_TELEGRAM_SCRIPT:-$HOME/.claude/channels/telegram/send.sh}"
 say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$LOG"; }
 tg()  { [ "$TELEGRAM" = "true" ] && [ -f "$TG_SCRIPT" ] && bash "$TG_SCRIPT" "🏢 DevCo: $*" >/dev/null 2>&1 || true; }
 
-# Desktop notification into the user's own (default) herdr session for
-# terminal events — complete / gave up. Best-effort: silent when the user
-# has no default session running.
+# Desktop notification in the user's herdr session for terminal events —
+# complete / gave up. Best-effort: silent when no default session runs.
 notify() {
   local sock
-  sock=$(session_socket default)
+  sock=$(default_socket)
   [ -n "$sock" ] || return 0
   HERDR_SOCKET_PATH="$sock" herdr notification show "🏢 DevCo" --body "$*" >/dev/null 2>&1 || true
 }

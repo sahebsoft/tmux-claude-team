@@ -14,11 +14,10 @@ team_load "$PROJECT_DIR"
 pane=$(pane_of "$ROLE")
 [ -n "$pane" ] || { echo "ERROR: role '$ROLE' not in panes.json" >&2; exit 1; }
 
-# pane itself gone? create a replacement tab in the office and remap it
+# pane itself gone? create a replacement tab in the team workspace and remap it
 if [ -z "$(pane_json "$pane")" ]; then
   echo "pane $pane is gone — creating a new tab for $ROLE"
-  ws_id=$(hs workspace list | jq -r '.result.workspaces[0].workspace_id')
-  out=$(hs tab create --workspace "$ws_id" --cwd "$WORKSPACE" --label "$ROLE")
+  out=$(hs tab create --workspace "$TEAM_HWS" --cwd "$WORKSPACE" --label "$ROLE" --no-focus)
   pane=$(jq -r '.result.root_pane.pane_id' <<<"$out")
   hs pane rename "$pane" "$ROLE" >/dev/null
   jq --arg r "$ROLE" --arg p "$pane" '.[$r]=$p' "$TEAM_DIR/panes.json" > "$TEAM_DIR/panes.json.tmp" \

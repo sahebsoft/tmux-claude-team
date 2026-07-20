@@ -10,8 +10,9 @@
 #               sends the failure back to the leader (see supervise.sh)
 #
 # Env: TEAM_MODEL (default sonnet), TEAM_MODEL_<ROLE> per-role override (e.g.
-#      TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku), TEAM_SESSION (default claude-team),
-#      TEAM_HOME (default ~/.claude-team — where runs live)
+#      TEAM_MODEL_LEADER=opus TEAM_MODEL_DEV2=haiku), TEAM_WORKSPACE (label of the
+#      team's herdr workspace, default claude-team), TEAM_HOME (default
+#      ~/.claude-team — where runs live)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +34,7 @@ command -v herdr >/dev/null 2>&1 || { echo "ERROR: herdr not found on PATH (http
 # replaced wholesale on every plugin update, which would orphan all run history.
 PROJECT_DIR="${PROJECT_DIR:-$TEAM_HOME/runs/run-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$PROJECT_DIR"; PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"   # everything downstream needs absolute paths
-SESSION="${TEAM_SESSION:-claude-team}"
+WSLABEL="${TEAM_WORKSPACE:-claude-team}"
 DEFAULT_MODEL="${TEAM_MODEL:-sonnet}"
 
 IFS=',' read -r -a ROLES <<< "$TEAM_CSV"
@@ -49,7 +50,7 @@ WORKSPACE="$PROJECT_DIR/workspace"
 
 echo "== DevCo starting =="
 echo "project dir : $PROJECT_DIR"
-echo "session     : $SESSION   team: ${ROLES[*]}   telegram: $TELEGRAM"
+echo "workspace   : $WSLABEL (in your default herdr session)   team: ${ROLES[*]}   telegram: $TELEGRAM"
 
 # ---------- 1. project scaffolding ----------
 mkdir -p "$TEAM_DIR/tickets" "$TEAM_DIR/roles" "$WORKSPACE"
@@ -90,43 +91,53 @@ if [ -f "$CFG" ]; then
   echo "pre-trusted workspace in ~/.claude.json"
 fi
 
-# ---------- 3. dedicated herdr session with one titled tab per role ----------
-herdr session stop "$SESSION" >/dev/null 2>&1 || true
-herdr session delete "$SESSION" >/dev/null 2>&1 || true
-# setsid detaches the headless server from this process group, so the team
-# survives the launching terminal/agent session being torn down (SIGHUP on
-# WSL/logind). The server owns every pane; nothing depends on this shell.
-if command -v setsid >/dev/null 2>&1; then
-  setsid herdr --session "$SESSION" server >/dev/null 2>&1 &
-else
-  herdr --session "$SESSION" server >/dev/null 2>&1 &
+# ---------- 3. team workspace in YOUR default herdr session ----------
+# The company appears as one labeled workspace right in the session you look
+# at every day — the agent sidebar shows every teammate with live states.
+TEAM_SOCKET=$(default_socket)
+if [ -z "$TEAM_SOCKET" ]; then
+  echo "herdr is not running — starting a headless default server (attach any time with: herdr)"
+  # setsid detaches the server from this process group, so the team survives
+  # the launching terminal/agent session being torn down (SIGHUP on WSL/logind).
+  if command -v setsid >/dev/null 2>&1; then
+    setsid herdr server >/dev/null 2>&1 &
+  else
+    herdr server >/dev/null 2>&1 &
+  fi
+  for _ in $(seq 1 25); do
+    TEAM_SOCKET=$(default_socket)
+    [ -n "$TEAM_SOCKET" ] && break
+    sleep 0.4
+  done
+  [ -n "$TEAM_SOCKET" ] || { echo "ERROR: could not start the default herdr server" >&2; exit 1; }
 fi
-TEAM_SOCKET=""
-for _ in $(seq 1 25); do
-  TEAM_SOCKET=$(session_socket "$SESSION")
-  [ -n "$TEAM_SOCKET" ] && break
-  sleep 0.4
+
+# tear down a previous team workspace with the same label before recreating it
+for wid in $(hs workspace list 2>/dev/null | jq -r --arg l "$WSLABEL" '.result.workspaces[] | select(.label==$l) | .workspace_id'); do
+  echo "closing previous '$WSLABEL' workspace ($wid)"
+  hs workspace close "$wid" >/dev/null 2>&1 || true
 done
-[ -n "$TEAM_SOCKET" ] || { echo "ERROR: herdr session '$SESSION' failed to start" >&2; exit 1; }
+
+# every role gets its own labeled tab (full-size pane) inside the workspace
+PANE_IDS=()
+out=$(hs workspace create --cwd "$WORKSPACE" --label "$WSLABEL" --focus)
+HWS=$(jq -r '.result.workspace.workspace_id' <<<"$out")
+first_tab=$(jq -r '.result.tab.tab_id' <<<"$out")
+PANE_IDS+=("$(jq -r '.result.root_pane.pane_id' <<<"$out")")
 
 jq -n --arg pd "$PLUGIN_DIR" --arg proj "$PROJECT_DIR" --arg ws "$WORKSPACE" \
-      --arg s "$SESSION" --arg sock "$TEAM_SOCKET" --argjson tg "$TELEGRAM" --argjson models "$models_json" \
+      --arg wl "$WSLABEL" --arg hws "$HWS" --arg sock "$TEAM_SOCKET" \
+      --argjson tg "$TELEGRAM" --argjson models "$models_json" \
       --arg roles "$(IFS=,; echo "${ROLES[*]}")" --arg verify "$VERIFY_SCRIPT" \
-  '{plugin_dir:$pd, project_dir:$proj, workspace:$ws, session:$s, socket:$sock, telegram:$tg,
+  '{plugin_dir:$pd, project_dir:$proj, workspace:$ws, workspace_label:$wl,
+    herdr_workspace:$hws, socket:$sock, telegram:$tg,
     sprint:1, roles:($roles|split(",")), models:$models}
    + (if $verify != "" then {verify_script:$verify} else {} end)' > "$TEAM_DIR/config.json"
 CONFIG="$TEAM_DIR/config.json"
 
-# One workspace "office"; every role gets its own labeled tab (full-size pane),
-# so herdr's agent sidebar shows the whole company with live agent states.
-PANE_IDS=()
-out=$(hs workspace create --cwd "$WORKSPACE" --label office)
-ws_id=$(jq -r '.result.workspace.workspace_id' <<<"$out")
-first_tab=$(jq -r '.result.tab.tab_id' <<<"$out")
-PANE_IDS+=("$(jq -r '.result.root_pane.pane_id' <<<"$out")")
 hs tab rename "$first_tab" "${ROLES[0]}" >/dev/null
 for ((i=1; i<${#ROLES[@]}; i++)); do
-  out=$(hs tab create --workspace "$ws_id" --cwd "$WORKSPACE" --label "${ROLES[$i]}")
+  out=$(hs tab create --workspace "$HWS" --cwd "$WORKSPACE" --label "${ROLES[$i]}" --no-focus)
   PANE_IDS+=("$(jq -r '.result.root_pane.pane_id' <<<"$out")")
 done
 [ "${#PANE_IDS[@]}" -eq "${#ROLES[@]}" ] || { echo "ERROR: expected ${#ROLES[@]} panes, got ${#PANE_IDS[@]}"; exit 1; }
@@ -163,7 +174,7 @@ done
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "" >&2
   echo "ERROR: agent(s) failed to launch: ${failed[*]}" >&2
-  echo "The session '$SESSION' is left running for inspection: herdr session attach $SESSION" >&2
+  echo "The '$WSLABEL' workspace is left in place for inspection (herdr sidebar)." >&2
   echo "Common cause on WSL: 'claude' not on PATH inside a non-login shell." >&2
   exit 1
 fi
@@ -193,7 +204,7 @@ kickoff_role client
 
 echo ""
 echo "== DevCo is running =="
-echo "watch     : herdr session attach $SESSION   (one tab per teammate, live agent states in the sidebar)"
+echo "watch     : the '$WSLABEL' workspace in your herdr sidebar (one tab per teammate, live agent states) — run 'herdr' if not attached"
 echo "monitor   : $PLUGIN_DIR/scripts/supervise.sh '$PROJECT_DIR'   (safe to re-run after a crash — it resumes)"
 echo "board     : TEAM_DIR='$TEAM_DIR' $PLUGIN_DIR/scripts/ticket.sh board"
 echo "dashboard : $PLUGIN_DIR/scripts/dashboard.sh '$PROJECT_DIR'"
