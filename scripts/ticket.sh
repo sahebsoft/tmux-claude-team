@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ticket.sh — minimal JSON ticket system (mini-Jira) for the tmux claude team.
+# ticket.sh — minimal JSON ticket system (mini-Jira) for the claude team.
 # Tickets live in $TEAM_DIR/tickets/TICKET-<n>.json
 set -euo pipefail
 

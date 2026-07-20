@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# start-team.sh — spawn the DevCo simulated software company in tmux.
+# start-team.sh — spawn the DevCo simulated software company in herdr.
 #
 # Usage: start-team.sh "<project idea>" [project_dir] [--team r1,r2,...] [--telegram] [--verify <script>]
 #   --team      comma list of roles (default: client,leader,architect,dev1,dev2,tester)
@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$IDEA" ] || { echo "usage: start-team.sh \"<project idea>\" [project_dir] [--team r1,r2,...] [--telegram] [--verify <script>]"; exit 1; }
+command -v herdr >/dev/null 2>&1 || { echo "ERROR: herdr not found on PATH (https://herdr.dev)" >&2; exit 1; }
 # Runs live under TEAM_HOME, NOT inside the plugin dir — the plugin cache is
 # replaced wholesale on every plugin update, which would orphan all run history.
 PROJECT_DIR="${PROJECT_DIR:-$TEAM_HOME/runs/run-$(date +%Y%m%d-%H%M%S)}"
@@ -79,14 +80,6 @@ if [ -n "$VERIFY_SCRIPT" ]; then
   [ -f "$VERIFY_SCRIPT" ] && VERIFY_SCRIPT="$(cd "$(dirname "$VERIFY_SCRIPT")" && pwd)/$(basename "$VERIFY_SCRIPT")"
 fi
 
-jq -n --arg pd "$PLUGIN_DIR" --arg proj "$PROJECT_DIR" --arg ws "$WORKSPACE" \
-      --arg s "$SESSION" --argjson tg "$TELEGRAM" --argjson models "$models_json" \
-      --arg roles "$(IFS=,; echo "${ROLES[*]}")" --arg verify "$VERIFY_SCRIPT" \
-  '{plugin_dir:$pd, project_dir:$proj, workspace:$ws, session:$s, telegram:$tg,
-    sprint:1, roles:($roles|split(",")), models:$models}
-   + (if $verify != "" then {verify_script:$verify} else {} end)' > "$TEAM_DIR/config.json"
-CONFIG="$TEAM_DIR/config.json"
-
 # ---------- 2. pre-trust the workspace so no dialogs block the agents ----------
 CFG="$HOME/.claude.json"
 if [ -f "$CFG" ]; then
@@ -97,30 +90,51 @@ if [ -f "$CFG" ]; then
   echo "pre-trusted workspace in ~/.claude.json"
 fi
 
-# ---------- 3. tmux session with one titled pane per role ----------
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-# setsid detaches the tmux server from this process group, so the team survives
-# the launching terminal/agent session being torn down (SIGHUP on WSL/logind).
-if command -v setsid >/dev/null 2>&1 && [ -z "${TMUX:-}" ]; then
-  setsid tmux new-session -d -s "$SESSION" -n office -x 240 -y 60 -c "$WORKSPACE"
+# ---------- 3. dedicated herdr session with one titled tab per role ----------
+herdr session stop "$SESSION" >/dev/null 2>&1 || true
+herdr session delete "$SESSION" >/dev/null 2>&1 || true
+# setsid detaches the headless server from this process group, so the team
+# survives the launching terminal/agent session being torn down (SIGHUP on
+# WSL/logind). The server owns every pane; nothing depends on this shell.
+if command -v setsid >/dev/null 2>&1; then
+  setsid herdr --session "$SESSION" server >/dev/null 2>&1 &
 else
-  tmux new-session -d -s "$SESSION" -n office -x 240 -y 60 -c "$WORKSPACE"
+  herdr --session "$SESSION" server >/dev/null 2>&1 &
 fi
-tmux set-option -t "$SESSION" pane-border-status top
-tmux set-option -t "$SESSION" pane-border-format " #{pane_title} "
-
-for ((i=1; i<${#ROLES[@]}; i++)); do
-  tmux split-window -t "$SESSION:office" -c "$WORKSPACE"
-  tmux select-layout -t "$SESSION:office" tiled
+TEAM_SOCKET=""
+for _ in $(seq 1 25); do
+  TEAM_SOCKET=$(session_socket "$SESSION")
+  [ -n "$TEAM_SOCKET" ] && break
+  sleep 0.4
 done
+[ -n "$TEAM_SOCKET" ] || { echo "ERROR: herdr session '$SESSION' failed to start" >&2; exit 1; }
 
-mapfile -t PANE_IDS < <(tmux list-panes -t "$SESSION:office" -F '#{pane_id}')
+jq -n --arg pd "$PLUGIN_DIR" --arg proj "$PROJECT_DIR" --arg ws "$WORKSPACE" \
+      --arg s "$SESSION" --arg sock "$TEAM_SOCKET" --argjson tg "$TELEGRAM" --argjson models "$models_json" \
+      --arg roles "$(IFS=,; echo "${ROLES[*]}")" --arg verify "$VERIFY_SCRIPT" \
+  '{plugin_dir:$pd, project_dir:$proj, workspace:$ws, session:$s, socket:$sock, telegram:$tg,
+    sprint:1, roles:($roles|split(",")), models:$models}
+   + (if $verify != "" then {verify_script:$verify} else {} end)' > "$TEAM_DIR/config.json"
+CONFIG="$TEAM_DIR/config.json"
+
+# One workspace "office"; every role gets its own labeled tab (full-size pane),
+# so herdr's agent sidebar shows the whole company with live agent states.
+PANE_IDS=()
+out=$(hs workspace create --cwd "$WORKSPACE" --label office)
+ws_id=$(jq -r '.result.workspace.workspace_id' <<<"$out")
+first_tab=$(jq -r '.result.tab.tab_id' <<<"$out")
+PANE_IDS+=("$(jq -r '.result.root_pane.pane_id' <<<"$out")")
+hs tab rename "$first_tab" "${ROLES[0]}" >/dev/null
+for ((i=1; i<${#ROLES[@]}; i++)); do
+  out=$(hs tab create --workspace "$ws_id" --cwd "$WORKSPACE" --label "${ROLES[$i]}")
+  PANE_IDS+=("$(jq -r '.result.root_pane.pane_id' <<<"$out")")
+done
 [ "${#PANE_IDS[@]}" -eq "${#ROLES[@]}" ] || { echo "ERROR: expected ${#ROLES[@]} panes, got ${#PANE_IDS[@]}"; exit 1; }
 
 json="{"
 for idx in "${!ROLES[@]}"; do
   role="${ROLES[$idx]}"; pane="${PANE_IDS[$idx]}"
-  tmux select-pane -t "$pane" -T "$role"
+  hs pane rename "$pane" "$role" >/dev/null
   json+="\"$role\":\"$pane\","
 done
 json="${json%,}}"
@@ -134,13 +148,13 @@ for idx in "${!ROLES[@]}"; do
   launch_agent "${PANE_IDS[$idx]}" "${ROLES[$idx]}"
 done
 
-echo "waiting for agents to boot..."
+echo "waiting for agents to boot (herdr agent detection confirms each one)..."
 failed=()
 for idx in "${!ROLES[@]}"; do
   # first pass already launched; ready_wait verifies. One retry via verified relaunch.
   if ! ready_wait "${PANE_IDS[$idx]}" "${ROLES[$idx]}"; then
     echo "  retrying ${ROLES[$idx]} launch..."
-    tmux send-keys -t "${PANE_IDS[$idx]}" C-c 2>/dev/null; sleep 1
+    hs pane send-keys "${PANE_IDS[$idx]}" c-c >/dev/null 2>&1; sleep 1
     if ! launch_agent_verified "${PANE_IDS[$idx]}" "${ROLES[$idx]}"; then
       failed+=("${ROLES[$idx]}")
     fi
@@ -149,7 +163,7 @@ done
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "" >&2
   echo "ERROR: agent(s) failed to launch: ${failed[*]}" >&2
-  echo "The session '$SESSION' is left running for inspection: tmux attach -t $SESSION" >&2
+  echo "The session '$SESSION' is left running for inspection: herdr session attach $SESSION" >&2
   echo "Common cause on WSL: 'claude' not on PATH inside a non-login shell." >&2
   exit 1
 fi
@@ -179,7 +193,7 @@ kickoff_role client
 
 echo ""
 echo "== DevCo is running =="
-echo "watch     : tmux attach -t $SESSION"
+echo "watch     : herdr session attach $SESSION   (one tab per teammate, live agent states in the sidebar)"
 echo "monitor   : $PLUGIN_DIR/scripts/supervise.sh '$PROJECT_DIR'   (safe to re-run after a crash — it resumes)"
 echo "board     : TEAM_DIR='$TEAM_DIR' $PLUGIN_DIR/scripts/ticket.sh board"
 echo "dashboard : $PLUGIN_DIR/scripts/dashboard.sh '$PROJECT_DIR'"

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# lib.sh — shared helpers for the tmux-claude-team scripts.
-# Callers either set PLUGIN_DIR/TEAM_DIR/WORKSPACE/SESSION themselves (start-team.sh)
+# lib.sh — shared helpers for the claude-team scripts (herdr edition).
+# The team lives in a dedicated named herdr session; every herdr call targets
+# that session's API socket via hs(). Callers either set
+# PLUGIN_DIR/TEAM_DIR/WORKSPACE/SESSION/TEAM_SOCKET themselves (start-team.sh)
 # or call team_load <project_dir> to read them from .team/config.json.
 
 # Durable home for run state (survives plugin cache updates).
@@ -15,8 +17,18 @@ team_load() {
   PLUGIN_DIR=$(jq -r '.plugin_dir' "$CONFIG")
   WORKSPACE=$(jq -r '.workspace' "$CONFIG")
   SESSION=$(jq -r '.session' "$CONFIG")
+  TEAM_SOCKET=$(jq -r '.socket' "$CONFIG")
   TELEGRAM=$(jq -r '.telegram // false' "$CONFIG")
   VERIFY_SCRIPT=$(jq -r '.verify_script // empty' "$CONFIG")
+}
+
+# All herdr calls go to the team's own named session, never the user's.
+hs() { HERDR_SOCKET_PATH="$TEAM_SOCKET" herdr "$@"; }
+
+# Socket path of a named herdr session; empty when it is not running.
+session_socket() {
+  herdr session list --json 2>/dev/null \
+    | jq -r --arg n "$1" '.sessions[] | select(.name==$n and .running) | .socket_path' 2>/dev/null
 }
 
 # Most recent run dir: durable location first, then the legacy in-plugin file.
@@ -44,22 +56,65 @@ role_model() { jq -r --arg r "$1" '.models[$r] // "sonnet"' "$CONFIG"; }
 
 pane_of() { jq -r --arg r "$1" '.[$r] // empty' "$TEAM_DIR/panes.json"; }
 
-# Is a live (non-shell) process running in the pane? Shell prompt = dead agent.
+# Full pane object as compact JSON, empty when the pane is gone.
+pane_json() { hs pane get "$1" 2>/dev/null | jq -c '.result.pane // empty' 2>/dev/null; }
+
+# herdr's integrated AI view of a pane: the claude integration reports each
+# agent's live state, so we ask herdr instead of scraping the terminal.
+#   idle|working|blocked|done|unknown -> a live agent, in that state
+#   none                              -> pane exists but no agent detected (bare shell)
+#   GONE                              -> pane no longer exists / session down
+agent_status() {
+  local j
+  j=$(pane_json "$1")
+  [ -n "$j" ] || { echo GONE; return; }
+  jq -r 'if .agent then (.agent_status // "unknown") else "none" end' <<<"$j"
+}
+
+# What claude says it is doing right now (herdr captures the terminal title).
+agent_activity() {
+  local j
+  j=$(pane_json "$1")
+  [ -n "$j" ] || return 0
+  jq -r '.terminal_title_stripped // empty' <<<"$j"
+}
+
+# Foreground process name in a pane ("bash", "claude", ...), GONE when the
+# pane no longer exists. Ground truth under the agent-status layer.
+pane_cmd() {
+  local out
+  out=$(hs pane process-info --pane "$1" 2>/dev/null) \
+    || { echo GONE; return; }
+  jq -r '.result.process_info.foreground_processes[0].name // "GONE"' <<<"$out" 2>/dev/null || echo GONE
+}
+
+# Is a live agent (or at least a non-shell process) running in the pane?
+# herdr's agent detection is authoritative when it has picked the agent up;
+# the process check covers the startup window before detection kicks in.
 agent_alive() {
-  local pane="$1" cmd
-  cmd=$(tmux display -p -t "$pane" '#{pane_current_command}' 2>/dev/null) || return 1
-  case "$cmd" in
-    bash|sh|zsh|dash|fish|ksh) return 1;;
+  case "$(agent_status "$1")" in
+    idle|working|blocked|done|unknown) return 0;;
+    GONE) return 1;;
+  esac
+  case "$(pane_cmd "$1")" in
+    bash|sh|zsh|dash|fish|ksh|GONE) return 1;;
     *) return 0;;
   esac
+}
+
+# Last logical (unwrapped) lines of a pane — reliable to grep, unlike the
+# wrapped visible screen.
+pane_tail() {
+  local pane="$1" n="${2:-40}"
+  hs pane read "$pane" --source recent-unwrapped 2>/dev/null | tail -"$n"
 }
 
 # type a literal line into a pane's Claude prompt and submit it
 send_line() {
   local pane="$1"; shift
-  tmux send-keys -t "$pane" -l -- "$*"
+  hs pane send-text "$pane" "$*" >/dev/null
   sleep 0.6
-  tmux send-keys -t "$pane" Enter
+  hs pane send-keys "$pane" enter >/dev/null
   sleep 0.5
 }
 
@@ -71,24 +126,31 @@ send_line() {
 launch_agent() {
   local pane="$1" role="$2" model
   model=$(role_model "$role")
-  tmux send-keys -t "$pane" \
-    "cd '$WORKSPACE' && env TEAM_ROLE=$role TEAM_DIR='$TEAM_DIR' PATH=\"$PLUGIN_DIR/scripts:\$PATH\" claude --dangerously-skip-permissions --model $model" Enter
+  hs pane run "$pane" \
+    "cd '$WORKSPACE' && env TEAM_ROLE=$role TEAM_DIR='$TEAM_DIR' PATH=\"$PLUGIN_DIR/scripts:\$PATH\" claude --dangerously-skip-permissions --model $model" >/dev/null
 }
 
 # Block until the Claude TUI in a pane is ready, auto-answering trust dialogs.
-# Returns 1 (with the pane's last lines on stderr) when the launch failed —
-# callers must NOT send prompts into an unready pane: with no TUI the text
-# lands in bash and the "agent" silently becomes a syntax error.
+# Ready = herdr's agent detection reports a live agent (idle/working), or the
+# TUI marker text appears. Returns 1 (with the pane's last lines on stderr)
+# when the launch failed — callers must NOT send prompts into an unready pane:
+# with no TUI the text lands in bash and the "agent" silently becomes a
+# syntax error.
 ready_wait() {
   local pane="$1" role="$2" t=0 cap
   while [ $t -lt 90 ]; do
-    cap=$(tmux capture-pane -p -t "$pane" 2>/dev/null || true)
+    # herdr has detected a live agent past its dialogs -> ready.
+    # (blocked/unknown fall through to the dialog-answering scrape below.)
+    case "$(agent_status "$pane")" in
+      idle|working|done) echo "  $role ready"; return 0;;
+    esac
+    cap=$(pane_tail "$pane" 40)
     if grep -q "Do you trust the files" <<<"$cap"; then
-      tmux send-keys -t "$pane" Enter; sleep 2; t=$((t+2)); continue
+      hs pane send-keys "$pane" enter >/dev/null; sleep 2; t=$((t+2)); continue
     fi
     if grep -qi "bypass permissions mode" <<<"$cap" && grep -qi "accept" <<<"$cap"; then
-      tmux send-keys -t "$pane" "2"; sleep 1
-      tmux send-keys -t "$pane" Enter; sleep 2; t=$((t+3)); continue
+      hs pane send-text "$pane" "2" >/dev/null; sleep 1
+      hs pane send-keys "$pane" enter >/dev/null; sleep 2; t=$((t+3)); continue
     fi
     if grep -Eq '\? for shortcuts|bypass permissions on' <<<"$cap"; then
       echo "  $role ready"
@@ -107,7 +169,7 @@ ready_wait() {
   done
   {
     echo "  ERROR: $role not ready after 90s. Last pane output:"
-    tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -6 | sed 's/^/    | /'
+    pane_tail "$pane" 40 | grep -v '^\s*$' | tail -6 | sed 's/^/    | /'
   } >&2
   return 1
 }
@@ -123,8 +185,8 @@ launch_agent_verified() {
     fi
     [ $attempt -eq 1 ] && echo "  retrying $role launch..." >&2
     # clear whatever half-state the pane is in before retrying
-    tmux send-keys -t "$pane" C-c 2>/dev/null; sleep 1
-    tmux send-keys -t "$pane" C-c 2>/dev/null; sleep 1
+    hs pane send-keys "$pane" c-c >/dev/null 2>&1; sleep 1
+    hs pane send-keys "$pane" c-c >/dev/null 2>&1; sleep 1
   done
   return 1
 }

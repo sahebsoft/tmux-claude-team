@@ -7,7 +7,7 @@
     {
       "name": "tmux-claude-team",
       "source": "./",
-      "description": "Autonomous tmux dev-company simulation with a JSON ticket board."
+      "description": "Autonomous herdr dev-company simulation with a JSON ticket board."
     }
   ]
 }

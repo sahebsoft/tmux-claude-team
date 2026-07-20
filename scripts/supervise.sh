@@ -3,6 +3,9 @@
 # Nudges on stalls, relaunches crashed agents, requests periodic standups,
 # gates completion through the optional --verify acceptance script,
 # and (if enabled) forwards key events to Telegram.
+# Herdr's integrated agent detection drives the health checks: each pane
+# reports its claude agent's live state (idle/working/blocked), so crash
+# and stall decisions come from the agent layer, not terminal scraping.
 # Safe to re-run after a crash: all state lives in files, so it resumes.
 # Usage: supervise.sh [project_dir]
 # Exit: 0 = PROJECT_COMPLETE (and verify passed, when configured)
@@ -36,9 +39,34 @@ TG_SCRIPT="${TEAM_TELEGRAM_SCRIPT:-$HOME/.claude/channels/telegram/send.sh}"
 say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$LOG"; }
 tg()  { [ "$TELEGRAM" = "true" ] && [ -f "$TG_SCRIPT" ] && bash "$TG_SCRIPT" "🏢 DevCo: $*" >/dev/null 2>&1 || true; }
 
+# Desktop notification into the user's own (default) herdr session for
+# terminal events — complete / gave up. Best-effort: silent when the user
+# has no default session running.
+notify() {
+  local sock
+  sock=$(session_socket default)
+  [ -n "$sock" ] || return 0
+  HERDR_SOCKET_PATH="$sock" herdr notification show "🏢 DevCo" --body "$*" >/dev/null 2>&1 || true
+}
+
 latest_activity() {
   find "$TEAM_DIR/tickets" "$TEAM_DIR/chat.log" "$WORKSPACE" \
     -not -path '*/.git/*' -printf '%T@\n' 2>/dev/null | sort -rn | head -1 | cut -d. -f1
+}
+
+# Is any agent in the team session actively working right now (per herdr)?
+team_working() {
+  hs agent list 2>/dev/null \
+    | jq -e '.result.agents[] | select(.agent_status=="working")' >/dev/null 2>&1
+}
+
+# "role=status role=status ..." for log lines.
+team_states() {
+  local role out=""
+  for role in $(jq -r 'keys[]' "$TEAM_DIR/panes.json"); do
+    out+="$role=$(agent_status "$(pane_of "$role")") "
+  done
+  echo "${out% }"
 }
 
 # ---- forward notable chat events (client brief, delivery, accept/reject) ----
@@ -70,14 +98,20 @@ scan_standup() {
   done <<<"$new"
 }
 
-# ---- crash detection: a role pane sitting at a bare shell = dead agent ----
+# ---- crash detection: herdr no longer sees a live agent in a role's pane ----
+# agent_status is the primary signal; the foreground-process check keeps us
+# from racing a normal claude restart that herdr has not re-detected yet.
 MAX_RELAUNCHES="${TEAM_MAX_RELAUNCHES:-3}"
 declare -A dead_count relaunches
 check_agents() {
-  local role pane cmd
+  local role pane st cmd
   for role in $(jq -r 'keys[]' "$TEAM_DIR/panes.json"); do
     pane=$(pane_of "$role")
-    cmd=$(tmux display -p -t "$pane" '#{pane_current_command}' 2>/dev/null || echo GONE)
+    st=$(agent_status "$pane")
+    case "$st" in
+      idle|working|blocked|done|unknown) dead_count[$role]=0; continue;;
+    esac
+    cmd=$(pane_cmd "$pane")
     case "$cmd" in
       bash|sh|zsh|dash|fish|ksh|GONE)
         dead_count[$role]=$(( ${dead_count[$role]:-0} + 1 ))
@@ -89,11 +123,12 @@ check_agents() {
             # auth, ...). Looping forever just types prompts into bash; stop loudly.
             say "agent '$role' failed to relaunch $MAX_RELAUNCHES times — unrecoverable, giving up"
             say "last pane output for '$role':"
-            tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -6 | sed 's/^/  | /' | tee -a "$LOG"
+            pane_tail "$pane" 40 | grep -v '^\s*$' | tail -6 | sed 's/^/  | /' | tee -a "$LOG"
             tg "supervisor gave up: agent '$role' unrecoverable after $MAX_RELAUNCHES relaunches"
+            notify "gave up: agent '$role' unrecoverable after $MAX_RELAUNCHES relaunches"
             exit 4
           fi
-          say "agent '$role' is down (pane cmd: $cmd) — relaunching (attempt ${relaunches[$role]}/$MAX_RELAUNCHES)"
+          say "agent '$role' is down (agent: $st, pane cmd: $cmd) — relaunching (attempt ${relaunches[$role]}/$MAX_RELAUNCHES)"
           tg "agent '$role' crashed, relaunching it"
           "$SCRIPT_DIR/relaunch-agent.sh" "$role" "$PROJECT_DIR" >>"$LOG" 2>&1 \
             && { say "agent '$role' relaunched"; relaunches[$role]=0; } \
@@ -124,6 +159,7 @@ run_verify_gate() {
   tg "verify gate FAILED (rejection $verify_rejections) — completion rejected"
   if [ "$verify_rejections" -ge "$MAX_VERIFY_REJECTIONS" ]; then
     say "verify gate failed $MAX_VERIFY_REJECTIONS times — giving up"
+    notify "gave up: verify gate failed $MAX_VERIFY_REJECTIONS times"
     exit 5
   fi
   # reject the completion: archive the marker and send the evidence to the leader
@@ -150,6 +186,7 @@ while true; do
     if run_verify_gate; then
       say "PROJECT_COMPLETE detected — success"
       tg "PROJECT COMPLETE ✅ $(head -1 "$TEAM_DIR/PROJECT_COMPLETE")"
+      notify "PROJECT COMPLETE ✅ $(head -1 "$TEAM_DIR/PROJECT_COMPLETE")"
       exit 0
     fi
     # gate rejected the completion — keep supervising the rework
@@ -158,6 +195,7 @@ while true; do
   if [ $((now - start)) -ge "$TIMEOUT" ]; then
     say "global timeout reached"
     tg "supervisor gave up: global timeout after ${TIMEOUT}s"
+    notify "gave up: global timeout after ${TIMEOUT}s"
     exit 3
   fi
 
@@ -174,22 +212,29 @@ while true; do
     say "standup requested"
   fi
 
-  # stall detection
+  # stall detection: quiet files AND nobody working. herdr's agent states
+  # cover the file check's blind spot — an agent deep in a long think writes
+  # nothing for minutes, and nudging it mid-thought only derails it.
   last=$(latest_activity); last=${last:-$start}
   idle=$((now - last))
   if [ "$idle" -ge "$STALL_SECS" ]; then
-    nudges=$((nudges + 1))
-    if [ "$nudges" -gt "$MAX_NUDGES" ]; then
-      say "exceeded $MAX_NUDGES nudges — giving up"
-      tg "supervisor gave up: team stuck after $MAX_NUDGES nudges"
-      exit 2
+    if team_working; then
+      say "files quiet ${idle}s but an agent is still working — not a stall ($(team_states))"
+    else
+      nudges=$((nudges + 1))
+      if [ "$nudges" -gt "$MAX_NUDGES" ]; then
+        say "exceeded $MAX_NUDGES nudges — giving up"
+        tg "supervisor gave up: team stuck after $MAX_NUDGES nudges"
+        notify "gave up: team stuck after $MAX_NUDGES nudges"
+        exit 2
+      fi
+      say "stall detected (idle ${idle}s, $(team_states)) — nudge #$nudges to leader"
+      tg "stall: no activity ${idle}s, nudging leader (#$nudges)"
+      TEAM_ROLE=system TEAM_DIR="$TEAM_DIR" "$SCRIPT_DIR/msg.sh" leader \
+        "SYSTEM NUDGE #$nudges: no team activity for ${idle}s. Run ticket.sh board, read the tail of chat.log, find who is stuck and message them a direct next action. If everything is done, drive delivery/acceptance now." \
+        >/dev/null 2>&1 || say "nudge send failed"
+      sleep 60
     fi
-    say "stall detected (idle ${idle}s) — nudge #$nudges to leader"
-    tg "stall: no activity ${idle}s, nudging leader (#$nudges)"
-    TEAM_ROLE=system TEAM_DIR="$TEAM_DIR" "$SCRIPT_DIR/msg.sh" leader \
-      "SYSTEM NUDGE #$nudges: no team activity for ${idle}s. Run ticket.sh board, read the tail of chat.log, find who is stuck and message them a direct next action. If everything is done, drive delivery/acceptance now." \
-      >/dev/null 2>&1 || say "nudge send failed"
-    sleep 60
   fi
 
   sleep $POLL

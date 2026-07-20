@@ -11,8 +11,8 @@ CHANGE="${1:?usage: sprint.sh \"<change request>\" [project_dir]}"
 PROJECT_DIR="${2:-$(last_run)}"
 team_load "$PROJECT_DIR"
 
-tmux has-session -t "$SESSION" 2>/dev/null \
-  || { echo "ERROR: session '$SESSION' is not running — start-team.sh first" >&2; exit 1; }
+[ -n "$(session_socket "$SESSION")" ] \
+  || { echo "ERROR: herdr session '$SESSION' is not running — start-team.sh first" >&2; exit 1; }
 
 sprint=$(jq -r '.sprint' "$CONFIG")
 next=$((sprint + 1))
